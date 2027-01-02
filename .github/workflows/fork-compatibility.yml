@@ -1,0 +1,127 @@
+name: Fork Compatibility
+
+on:
+  pull_request:
+    branches:
+      - ver/26.2
+      - ver/26.3
+      - experiment/4.6.14
+      - experiment/4.6.15
+      - main
+  push:
+    branches:
+      - 'beta/**'
+      - ver/26.2
+      - ver/26.3
+      - experiment/4.6.14
+      - experiment/4.6.15
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VIABEDROCK_REPOSITORY: Peaks2000/ViaBedrockPeaks
+  VIABEDROCK_REF: 7e81981e3e7e4ad7c577902da16950141b666b2c
+  VIALEGACY_REPOSITORY: Peaks2000/ViaLegacyPeaks
+  VIALEGACY_REF: f716f063e6a7c29e3068a67c0ac23014df8a9083
+
+jobs:
+  preserve-fork:
+    name: Quality and preservation gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout ViaFabricPlus fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ViaFabricPlus
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify PeaksManager only lists stable release assets
+        if: github.repository == 'Peaks2000/ViaFabricPlusPeaks' && (github.ref == 'refs/heads/main' || github.base_ref == 'main')
+        working-directory: ViaFabricPlus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .assets[].browser_download_url' \
+            | python3 .github/scripts/check-peaksmanager-catalog.py
+
+      - name: Checkout pinned ViaBedrock fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.VIABEDROCK_REPOSITORY }}
+          ref: ${{ env.VIABEDROCK_REF }}
+          path: ViaBedrock
+          persist-credentials: false
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92 # v6.2.0
+        with:
+          cache-disabled: true
+          cache-provider: basic
+
+      - name: Verify pinned dependency
+        working-directory: ViaBedrock
+        run: test "$(git rev-parse HEAD)" = "${VIABEDROCK_REF}"
+
+      # Gradle resolves ViaLegacy from this branch, so it has to point to the tested commit
+      - name: Verify pinned ViaLegacy branch
+        working-directory: ViaFabricPlus
+        run: |
+          branch=$(sed -n 's/^vialegacy_branch=//p' gradle.properties)
+          test "$(git ls-remote "https://github.com/${VIALEGACY_REPOSITORY}.git" "refs/heads/${branch}" | cut -f1)" = "${VIALEGACY_REF}"
+
+      - name: Check source quality
+        working-directory: ViaFabricPlus
+        run: |
+          if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            git -c core.whitespace=cr-at-eol diff --check HEAD^ HEAD
+          fi
+
+      - name: Ensure Gradle wrapper is executable
+        working-directory: ViaFabricPlus
+        run: chmod +x gradlew
+
+      - name: Compile against pinned ViaBedrock
+        working-directory: ViaFabricPlus
+        run: ./gradlew --include-build ../ViaBedrock compileJava --stacktrace
+
+      - name: Run enabled fork regression tests
+        working-directory: ViaFabricPlus
+        run: ./gradlew --include-build ../ViaBedrock test -I .github/gradle/enable-vfp-tests.gradle --stacktrace
+
+      - name: Build distributable
+        working-directory: ViaFabricPlus
+        run: ./gradlew --include-build ../ViaBedrock build -I .github/gradle/enable-vfp-tests.gradle --stacktrace
+
+      - name: Audit fork JAR invariants
+        working-directory: ViaFabricPlus
+        shell: bash
+        run: |
+          mapfile -t artifacts < <(find build/libs -maxdepth 1 -type f -name 'ViaFabricPlusPeaks-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' -print)
+          test "${#artifacts[@]}" -eq 1
+          jar_path="${artifacts[0]}"
+          python3 .github/scripts/verify-webrtc.py --mod "$jar_path"
+          unzip -t "$jar_path"
+          zipinfo -1 "$jar_path" | grep -Eq '^META-INF/jars/ViaBedrock-.*\.jar$'
+          zipinfo -1 "$jar_path" | grep -Eq '^META-INF/jars/ViaLegacy-.*\.jar$'
+          zipinfo -1 "$jar_path" | grep -qx 'viafabricplus/compatibility/ViaBedrock-compatibility-1.26.70.jar'
+          zipinfo -1 "$jar_path" | grep -qx 'META-INF/jars/webrtc-java-peaks-1.0.4-m159.jar'
+          zipinfo -1 "$jar_path" | grep -qx 'META-INF/jars/webrtc-java-peaks-1.0.4-m159-linux-x86_64.jar'
+          zipinfo -1 "$jar_path" | grep -qx 'META-INF/jars/webrtc-java-peaks-1.0.4-m159-linux-aarch64.jar'
+          zipinfo -1 "$jar_path" | grep -qx 'META-INF/jars/webrtc-java-peaks-1.0.4-m159-macos-aarch64.jar'
+          zipinfo -1 "$jar_path" | grep -qx 'META-INF/jars/webrtc-java-peaks-1.0.4-m159-windows-x86_64.jar'
+          zipinfo -1 "$jar_path" | grep -qx 'META-INF/jars/webrtc-java-peaks-1.0.4-m159-windows-aarch64.jar'
+          zipinfo -1 "$jar_path" | grep -qx 'META-INF/licenses/viafabricplus/LICENSE'
+          zipinfo -1 "$jar_path" | grep -qx 'META-INF/licenses/webrtc-java-m159/LICENSE'
+          unzip -p "$jar_path" assets/viafabricplus/lang/en_us.json | grep -q 'bedrock_worlds.viafabricplus'
